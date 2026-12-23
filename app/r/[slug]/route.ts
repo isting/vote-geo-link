@@ -1,10 +1,13 @@
 import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { getGeoIntelligenceFromRequest } from "@/lib/geo";
-import { createVerificationToken, evaluateVerification } from "@/lib/geo-rules";
+import { isRequestHttps } from "@/lib/auth";
 import { getLinkBySlug, hasRecentForeignVisit, recordVisit } from "@/lib/db";
+import { getGeoIntelligenceFromRequest } from "@/lib/geo";
+import { createVerificationToken, evaluateVerification, getGeoBlockReason } from "@/lib/geo-rules";
 import { createSiteUrl } from "@/lib/site-url";
 import type { VerificationMode } from "@/lib/types";
+
+export const dynamic = "force-dynamic";
 
 const FALLBACK_PATH = "/unavailable";
 const DEVICE_COOKIE_NAME = "_vgl_did";
@@ -24,26 +27,25 @@ function attachDeviceCookie(
   isNew: boolean
 ) {
   if (!isNew) return;
-  const isHttps =
-    request.headers.get("x-forwarded-proto") === "https" ||
-    request.nextUrl.protocol === "https:";
   response.cookies.set(DEVICE_COOKIE_NAME, deviceId, {
     httpOnly: true,
     sameSite: "lax",
-    secure: isHttps,
+    secure: isRequestHttps(request),
     path: "/",
     maxAge: 60 * 60 * 24 * 30
   });
 }
 
 function redirectNoStore(
-  url: string | URL,
+  url: string,
   request: NextRequest,
   deviceId?: string,
   isNewDevice?: boolean
 ) {
-  const response = NextResponse.redirect(url, 302);
-  response.headers.set("Cache-Control", "no-store");
+  const response = new NextResponse(null, {
+    status: 302,
+    headers: { Location: url, "Cache-Control": "no-store" }
+  });
   if (deviceId && isNewDevice) {
     attachDeviceCookie(response, request, deviceId, true);
   }
@@ -62,15 +64,15 @@ function renderInterstitialHtml(options: {
   slug: string;
   mode: Extract<VerificationMode, "smart" | "strict">;
   token: string;
-  fallbackPath: string;
+  fallbackUrl: string;
 }) {
-  const { slug, mode, token, fallbackPath } = options;
-  const safeFallback = escapeHtmlAttr(fallbackPath);
+  const { slug, mode, token, fallbackUrl } = options;
+  const safeFallback = escapeHtmlAttr(fallbackUrl);
   const configJson = JSON.stringify({
     endpoint: `/api/resolve/${encodeURIComponent(slug)}`,
     token,
     mode,
-    fallback: fallbackPath
+    fallback: fallbackUrl
   }).replace(/</g, "\\u003c");
 
   const isStrict = mode === "strict";
@@ -92,14 +94,14 @@ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:c
 h1{margin:0 0 8px;font-size:17px;font-weight:700}
 p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
 .btn{margin-top:16px;width:100%;height:42px;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
-.btn:disabled{opacity:.6}
+.btn:disabled{opacity:.6;cursor:not-allowed}
 .hint{margin-top:12px;font-size:12px;color:#94a3b8}
 .hidden{display:none}
 </style>
 </head>
 <body>
 <main class="card">
-  <div id="spin" class="spinner"></div>
+  <div id="spin" class="spinner ${isStrict ? "hidden" : ""}"></div>
   <h1 id="title">${isStrict ? "Location Verification" : "Checking Access…"}</h1>
   <p id="desc">${
     isStrict
@@ -113,6 +115,9 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
 (function(){
   var cfg=${configJson};
   var submitted=false;
+  window.addEventListener("pageshow",function(ev){
+    if(ev.persisted){window.location.reload();}
+  });
   function simpleHash(str){
     var h=2166136261;
     for(var i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619);}
@@ -177,15 +182,20 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
     submit(null);
     return;
   }
+  var spin=document.getElementById("spin");
   var btn=document.getElementById("geoBtn");
   var desc=document.getElementById("desc");
-  function requestGeo(){
+  var manualTries=0;
+  function requestGeo(isManual){
+    if(submitted)return;
     if(!navigator.geolocation){
       submit({gps:null,gpsError:"unsupported"});
       return;
     }
-    if(btn)btn.disabled=true;
-    if(desc)desc.textContent="Requesting location permission…";
+    if(isManual){manualTries+=1;}
+    if(spin)spin.classList.remove("hidden");
+    if(btn){btn.disabled=true;btn.textContent="Requesting Location…";}
+    if(desc)desc.textContent="Waiting for location permission…";
     navigator.geolocation.getCurrentPosition(
       function(pos){
         submit({
@@ -197,13 +207,25 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
         });
       },
       function(err){
+        var code=err&&typeof err.code==="number"?err.code:0;
+        // On auto-trigger or timeout, let the user tap the button (many mobile WebViews require a user gesture).
+        if(!isManual||(code!==1&&manualTries<2)){
+          if(spin)spin.classList.add("hidden");
+          if(btn){btn.disabled=false;btn.textContent="Allow Location & Continue";}
+          if(desc){
+            desc.textContent=code===1
+              ?"Location permission is required. Tap the button below and choose Allow."
+              :"Unable to read location yet. Tap the button below to try again.";
+          }
+          return;
+        }
         submit({gps:null,gpsError:(err&&err.message)||"denied"});
       },
       {enableHighAccuracy:false,timeout:9000,maximumAge:60000}
     );
   }
-  if(btn)btn.addEventListener("click",requestGeo);
-  requestGeo();
+  if(btn)btn.addEventListener("click",function(){requestGeo(true);});
+  requestGeo(false);
 })();
 </script>
 </body>
@@ -216,8 +238,8 @@ export async function GET(
 ) {
   const { slug } = await context.params;
   const link = await getLinkBySlug(slug);
-  const fallbackPath = `${FALLBACK_PATH}?ref=${encodeURIComponent(slug)}`;
-  const fallbackUrl = createSiteUrl(request, fallbackPath);
+  const fallbackPath = `${FALLBACK_PATH}?ref=${encodeURIComponent(slug)}` as const;
+  const fallbackUrl = createSiteUrl(fallbackPath);
 
   if (!link || link.status !== "active") {
     return redirectNoStore(fallbackUrl, request);
@@ -269,7 +291,8 @@ export async function GET(
     requireNetworkInfo: true
   });
 
-  if (!link.allowedCountries.includes(geo.countryCode)) {
+  const geoBlockReason = getGeoBlockReason(mode, link.allowedCountries, geo);
+  if (geoBlockReason) {
     await recordVisit({
       link,
       countryCode: geo.countryCode,
@@ -278,23 +301,7 @@ export async function GET(
       userAgent,
       referer,
       verificationMode: mode,
-      blockReason: "country_blocked",
-      isp: geo.isp || geo.org,
-      deviceHash: deviceId
-    });
-    return redirectNoStore(fallbackUrl, request, deviceId, isNew);
-  }
-
-  if (geo.isDatacenterOrVpn && !geo.isTrustedCarrier) {
-    await recordVisit({
-      link,
-      countryCode: geo.countryCode,
-      decision: "fallback",
-      ip: geo.ip,
-      userAgent,
-      referer,
-      verificationMode: mode,
-      blockReason: "datacenter_vpn",
+      blockReason: geoBlockReason,
       isp: geo.isp || geo.org,
       deviceHash: deviceId
     });
@@ -323,6 +330,7 @@ export async function GET(
     slug: link.slug,
     mode,
     ip: geo.ip,
+    countryCode: geo.countryCode,
     referer
   });
 
@@ -330,7 +338,7 @@ export async function GET(
     slug: link.slug,
     mode,
     token,
-    fallbackPath
+    fallbackUrl
   });
 
   const response = new NextResponse(html, {

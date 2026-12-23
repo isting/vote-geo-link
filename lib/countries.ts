@@ -13,9 +13,3 @@ export const COUNTRY_OPTIONS: CountryOption[] = [
 ];
 
 export const COUNTRY_CODES = new Set(COUNTRY_OPTIONS.map((country) => country.code));
-
-export const COUNTRY_GROUPS: Array<{
-  id: string;
-  label: string;
-  countries: string[];
-}> = [];

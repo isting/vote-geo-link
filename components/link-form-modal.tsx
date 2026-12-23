@@ -5,20 +5,14 @@ import type { CountryOption } from "@/lib/countries";
 import type { CampaignLink, LinkStatus, VerificationMode } from "@/lib/types";
 import { VERIFICATION_MODE_OPTIONS } from "@/lib/verification-modes";
 
-export type CountryGroup = {
-  id: string;
-  label: string;
-  countries: string[];
-};
-
 type LinkFormModalProps = {
   open: boolean;
   mode: "create" | "edit";
   initialLink: CampaignLink | null;
   countryOptions: CountryOption[];
-  countryGroups: CountryGroup[];
   onClose: () => void;
   onSuccess: (message: string) => Promise<void> | void;
+  onUnauthorized?: () => void;
 };
 
 function toDateTimeLocalValue(iso: string | null) {
@@ -40,9 +34,9 @@ export function LinkFormModal({
   mode,
   initialLink,
   countryOptions,
-  countryGroups,
   onClose,
   onSuccess,
+  onUnauthorized,
 }: LinkFormModalProps) {
   const [name, setName] = useState("");
   const [targetUrl, setTargetUrl] = useState("");
@@ -107,12 +101,6 @@ export function LinkFormModal({
     );
   }
 
-  function applyGroup(countries: string[]) {
-    setSelectedCountries((current) =>
-      Array.from(new Set([...current, ...countries])),
-    );
-  }
-
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -122,8 +110,17 @@ export function LinkFormModal({
       return;
     }
 
+    let expiresAtIso: string | null = null;
+    if (expiresAt) {
+      const parsedDate = new Date(expiresAt);
+      if (Number.isNaN(parsedDate.getTime())) {
+        setError("请输入有效的过期时间。");
+        return;
+      }
+      expiresAtIso = parsedDate.toISOString();
+    }
+
     setIsSubmitting(true);
-    const expiresAtIso = expiresAt ? new Date(expiresAt).toISOString() : null;
 
     try {
       const url =
@@ -144,6 +141,11 @@ export function LinkFormModal({
           ...(mode === "edit" ? { status } : {}),
         }),
       });
+
+      if (response.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
 
       const payload = (await response.json().catch(() => ({}))) as {
         error?: string;
@@ -251,7 +253,13 @@ export function LinkFormModal({
             ) : (
               <div className="field">
                 <span className="field-label">分流策略</span>
-                <div className="readonly-pill">命中允许区域 302 放行 · 其余跳转备用页</div>
+                <div className="readonly-pill">
+                  {verificationMode === "fast"
+                    ? "命中允许区域 302 直跳 · 其余进入备用页"
+                    : verificationMode === "smart"
+                      ? "H5 无感防伪核验通过后跳转 · 异常进入备用页"
+                      : "H5 风控 + GPS 边界校验通过后跳转 · 其余进入备用页"}
+                </div>
               </div>
             )}
           </div>
@@ -358,16 +366,6 @@ export function LinkFormModal({
                 </span>
               </div>
               <div className="quick-pills">
-                {countryGroups.map((group) => (
-                  <button
-                    type="button"
-                    key={group.id}
-                    className="mini-pill"
-                    onClick={() => applyGroup(group.countries)}
-                  >
-                    + {group.label}
-                  </button>
-                ))}
                 <button
                   type="button"
                   className="mini-pill"

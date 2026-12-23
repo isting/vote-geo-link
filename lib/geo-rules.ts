@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
 import { isPointInCountry } from "./country-polygons";
 import type { GeoIntelligence } from "./geo";
 import type { BlockReason, VerificationMode } from "./types";
@@ -33,12 +33,32 @@ const COUNTRY_TIMEZONES: Record<string, string[]> = {
     "America/Anchorage",
     "Pacific/Honolulu",
     "America/Indiana/Indianapolis",
+    "America/Indiana/Knox",
+    "America/Indiana/Marengo",
+    "America/Indiana/Petersburg",
+    "America/Indiana/Tell_City",
+    "America/Indiana/Vevay",
+    "America/Indiana/Vincennes",
+    "America/Indiana/Winamac",
     "America/Kentucky/Louisville",
+    "America/Kentucky/Monticello",
+    "America/North_Dakota/Beulah",
+    "America/North_Dakota/Center",
+    "America/North_Dakota/New_Salem",
+    "America/Menominee",
     "America/Boise",
     "America/Juneau",
     "America/Sitka",
+    "America/Metlakatla",
+    "America/Yakutat",
     "America/Nome",
-    "America/Adak"
+    "America/Adak",
+    "US/Eastern",
+    "US/Central",
+    "US/Mountain",
+    "US/Pacific",
+    "US/Alaska",
+    "US/Hawaii"
   ]
 };
 
@@ -113,22 +133,26 @@ export type VerificationOutcome = {
 
 function isTimezoneValidForCountry(
   countryCode: string,
-  timezone: string,
-  timezoneOffset: number | null | undefined
+  timezone: unknown,
+  timezoneOffset: unknown
 ): boolean {
-  const tz = timezone.trim();
+  const tz = typeof timezone === "string" ? timezone.trim() : "";
+  const offset =
+    typeof timezoneOffset === "number" && Number.isFinite(timezoneOffset)
+      ? timezoneOffset
+      : null;
 
   // India-specific strict check: IST is uniquely UTC+5:30 (-330) with Asia/Kolkata or Asia/Calcutta.
   if (countryCode === "IN") {
     if (tz === "Asia/Kolkata" || tz === "Asia/Calcutta") {
-      return timezoneOffset === undefined || timezoneOffset === null || timezoneOffset === -330;
+      return offset === null || offset === -330;
     }
     // Reject Sri Lanka (Asia/Colombo) and any other non-Indian timezone.
     if (tz && tz !== "Asia/Kolkata" && tz !== "Asia/Calcutta") {
       return false;
     }
     // If ancient WebView returned empty timezone string, fall back to exact -330 offset check.
-    return timezoneOffset === -330;
+    return offset === -330;
   }
 
   const validZones = COUNTRY_TIMEZONES[countryCode];
@@ -146,10 +170,11 @@ function isTimezoneValidForCountry(
 
 function isLanguageClearlyConflicting(
   countryCode: string,
-  languages: string[] | undefined,
+  languages: unknown,
   acceptLanguageHeader: string
 ): boolean {
-  const normalized = (languages ?? [])
+  const normalized = (Array.isArray(languages) ? languages : [])
+    .filter((item): item is string => typeof item === "string")
     .map((l) => l.trim().toLowerCase())
     .filter(Boolean);
 
@@ -192,6 +217,17 @@ function isLanguageClearlyConflicting(
   return false;
 }
 
+export function getGeoBlockReason(
+  mode: VerificationMode,
+  allowedCountries: string[],
+  geo: GeoIntelligence
+): BlockReason | null {
+  if (!allowedCountries.includes(geo.countryCode)) return "country_blocked";
+  if (mode === "fast") return null;
+  if (!geo.hasNetworkInfo) return "network_unavailable";
+  return geo.isDatacenterOrVpn && !geo.isTrustedCarrier ? "datacenter_vpn" : null;
+}
+
 export function evaluateVerification(input: {
   mode: VerificationMode;
   allowedCountries: string[];
@@ -203,22 +239,17 @@ export function evaluateVerification(input: {
   const { mode, allowedCountries, geo, signals, acceptLanguageHeader = "", recentForeignCountry } =
     input;
 
-  // 1. Country whitelist (all modes)
-  if (!allowedCountries.includes(geo.countryCode)) {
-    return { decision: "fallback", blockReason: "country_blocked" };
+  const geoBlockReason = getGeoBlockReason(mode, allowedCountries, geo);
+  if (geoBlockReason) {
+    return { decision: "fallback", blockReason: geoBlockReason };
   }
 
   if (mode === "fast") {
     return { decision: "allowed", blockReason: null };
   }
 
-  // 2. Datacenter / Commercial VPN check (smart & strict)
-  if (geo.isDatacenterOrVpn && !geo.isTrustedCarrier) {
-    return { decision: "fallback", blockReason: "datacenter_vpn" };
-  }
-
   // 3. Automation / WebDriver check
-  if (signals?.webdriver) {
+  if (signals?.webdriver === true) {
     return { decision: "fallback", blockReason: "automation_detected" };
   }
 
@@ -230,7 +261,7 @@ export function evaluateVerification(input: {
   // 5. Device timezone consistency check
   const timezoneValid = isTimezoneValidForCountry(
     geo.countryCode,
-    signals?.timezone ?? "",
+    signals?.timezone,
     signals?.timezoneOffset
   );
   if (!timezoneValid) {
@@ -248,7 +279,7 @@ export function evaluateVerification(input: {
 
   // 7. Strict mode: GPS coordinate boundary verification
   const gps = signals?.gps;
-  if (!gps || typeof gps.lat !== "number" || typeof gps.lng !== "number") {
+  if (!gps || typeof gps !== "object" || typeof gps.lat !== "number" || typeof gps.lng !== "number") {
     return { decision: "fallback", blockReason: "gps_denied" };
   }
 
@@ -264,8 +295,10 @@ export function evaluateVerification(input: {
   }
 
   if (
-    typeof gps.accuracy === "number" &&
-    (!Number.isFinite(gps.accuracy) || gps.accuracy <= 0 || gps.accuracy > 50000)
+    typeof gps.accuracy !== "number" ||
+    !Number.isFinite(gps.accuracy) ||
+    gps.accuracy <= 0 ||
+    gps.accuracy > 50000
   ) {
     return { decision: "fallback", blockReason: "gps_invalid" };
   }
@@ -285,26 +318,61 @@ const TOKEN_TTL_MS = 5 * 60 * 1000;
 function getTokenSecret() {
   const globalForSecret = globalThis as typeof globalThis & {
     __geoLinkTokenSecret?: string;
+    __geoLinkWarnedTokenSecret?: boolean;
   };
-  if (process.env.GEO_VERIFY_SECRET) {
-    return process.env.GEO_VERIFY_SECRET;
+  const configured = process.env.GEO_VERIFY_SECRET?.trim();
+  if (configured) {
+    return configured;
   }
   if (!globalForSecret.__geoLinkTokenSecret) {
-    // Deterministic per-process fallback secret when env var is not configured.
-    globalForSecret.__geoLinkTokenSecret = createHmac(
-      "sha256",
-      process.env.APP_BASE_URL || "vote-geo-link-default-secret"
-    )
-      .update("verification-token-key-v1")
-      .digest("hex");
+    globalForSecret.__geoLinkTokenSecret = randomBytes(32).toString("hex");
+    if (process.env.NODE_ENV === "production" && !globalForSecret.__geoLinkWarnedTokenSecret) {
+      globalForSecret.__geoLinkWarnedTokenSecret = true;
+      console.warn(
+        "[geo-rules] GEO_VERIFY_SECRET is not set; using an ephemeral per-process secret."
+      );
+    }
   }
   return globalForSecret.__geoLinkTokenSecret;
+}
+
+function expandIpv6Prefix64(ip: string): string | null {
+  const clean = ip.split("%")[0].toLowerCase();
+  if (!clean.includes(":")) return null;
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && missing < 0) return null;
+
+  const full =
+    halves.length === 2
+      ? [...left, ...Array<string>(missing).fill("0"), ...right]
+      : left;
+  if (full.length !== 8 || full.some((seg) => !/^[0-9a-f]{1,4}$/.test(seg))) {
+    return null;
+  }
+  return `v6:${full
+    .slice(0, 4)
+    .map((seg) => seg.padStart(4, "0"))
+    .join(":")}`;
+}
+
+function normalizeIpForTokenBinding(ip: string): string {
+  const clean = ip.trim().toLowerCase();
+  // Bind IPv6 addresses by /64 prefix to tolerate carrier privacy-extension address rotation.
+  const v6Prefix = expandIpv6Prefix64(clean);
+  return v6Prefix ?? clean;
 }
 
 export function createVerificationToken(payload: {
   slug: string;
   mode: VerificationMode;
   ip: string;
+  countryCode: string;
   referer?: string;
 }) {
   const exp = Date.now() + TOKEN_TTL_MS;
@@ -312,7 +380,8 @@ export function createVerificationToken(payload: {
     JSON.stringify({
       slug: payload.slug,
       mode: payload.mode,
-      ip: payload.ip,
+      ipKey: normalizeIpForTokenBinding(payload.ip),
+      cc: payload.countryCode,
       referer: (payload.referer ?? "").slice(0, 240),
       exp
     }),
@@ -324,7 +393,7 @@ export function createVerificationToken(payload: {
 
 export function verifyVerificationToken(
   token: string,
-  expected: { slug: string; ip: string }
+  expected: { slug: string; ip: string; countryCode: string }
 ): { ok: true; mode: VerificationMode; referer: string } | { ok: false } {
   const parts = token.split(".");
   if (parts.length !== 2) return { ok: false };
@@ -345,14 +414,23 @@ export function verifyVerificationToken(
     const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as {
       slug?: string;
       mode?: VerificationMode;
-      ip?: string;
+      ipKey?: string;
+      cc?: string;
       referer?: string;
       exp?: number;
     };
 
+    const expectedIpKey = normalizeIpForTokenBinding(expected.ip);
+    const sameIpFamily =
+      (parsed.ipKey?.startsWith("v6:") ?? false) === expectedIpKey.startsWith("v6:");
+    const ipMatches =
+      parsed.ipKey === expectedIpKey ||
+      // Tolerate dual-stack IPv4 <-> IPv6 hops on mobile carriers when country still matches.
+      (!sameIpFamily && parsed.cc === expected.countryCode && expected.countryCode !== "ZZ");
+
     if (
       parsed.slug !== expected.slug ||
-      parsed.ip !== expected.ip ||
+      !ipMatches ||
       typeof parsed.exp !== "number" ||
       parsed.exp < Date.now() ||
       (parsed.mode !== "smart" && parsed.mode !== "strict")

@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import type { AdminAuthMode } from "@/lib/auth";
 import type { CountryOption } from "@/lib/countries";
 import type { CampaignLink, LinkStats, VerificationMode } from "@/lib/types";
 import {
@@ -8,11 +10,12 @@ import {
   VERIFICATION_MODE_OPTIONS
 } from "@/lib/verification-modes";
 import { LinkDetailDrawer } from "./link-detail-drawer";
-import { CountryGroup, LinkFormModal } from "./link-form-modal";
+import { LinkFormModal } from "./link-form-modal";
 
 type DashboardProps = {
   countryOptions: CountryOption[];
-  countryGroups: CountryGroup[];
+  authMode: AdminAuthMode;
+  publicOrigin: string | null;
 };
 
 type StatusFilter = "all" | "active" | "disabled" | "expired";
@@ -72,12 +75,15 @@ function buildPageNumbers(current: number, total: number): Array<number | "...">
   return pages;
 }
 
-export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
+export function Dashboard({ countryOptions, authMode, publicOrigin }: DashboardProps) {
+  const router = useRouter();
   const [stats, setStats] = useState<LinkStats[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string>("");
-  const [origin, setOrigin] = useState("");
+  const [browserOrigin, setBrowserOrigin] = useState("");
+  const origin = publicOrigin ?? browserOrigin;
 
   // Filters, sorting, pagination
   const [searchQuery, setSearchQuery] = useState("");
@@ -117,10 +123,19 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const handleUnauthorized = useCallback(() => {
+    router.replace("/login");
+    router.refresh();
+  }, [router]);
+
   const refreshStats = useCallback(async (silent = false) => {
     if (!silent) setIsRefreshing(true);
     try {
       const response = await fetch("/api/stats", { cache: "no-store" });
+      if (response.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (!response.ok) throw new Error("fetch failed");
       const payload = (await response.json()) as { stats: LinkStats[] };
       setStats(payload.stats);
@@ -137,10 +152,32 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
       setIsLoading(false);
       setIsRefreshing(false);
     }
-  }, [showToast]);
+  }, [handleUnauthorized, showToast]);
 
   useEffect(() => {
-    setOrigin(window.location.origin);
+    if (!deleteTarget) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape" && !busyLinkId) {
+        setDeleteTarget(null);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [deleteTarget, busyLinkId]);
+
+  async function handleLogout() {
+    setIsLoggingOut(true);
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+      router.replace("/login");
+      router.refresh();
+    } finally {
+      setIsLoggingOut(false);
+    }
+  }
+
+  useEffect(() => {
+    setBrowserOrigin(window.location.origin);
     void refreshStats(true);
   }, [refreshStats]);
 
@@ -302,7 +339,20 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
 
   async function handleCopyUrl(url: string) {
     try {
-      await navigator.clipboard.writeText(url);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const input = document.createElement("textarea");
+        input.value = url;
+        input.setAttribute("readonly", "");
+        input.style.position = "fixed";
+        input.style.opacity = "0";
+        document.body.appendChild(input);
+        input.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(input);
+        if (!copied) throw new Error("copy failed");
+      }
       showToast(`已复制短链：${url}`);
     } catch {
       showToast("复制失败，请手动选中复制。", "error");
@@ -319,6 +369,11 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
         body: JSON.stringify({ status: nextStatus }),
       });
 
+      if (response.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+
       if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string };
         showToast(payload.error ?? "切换状态失败。", "error");
@@ -331,6 +386,8 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
           ? `已启用短链「${link.name}」`
           : `已停用短链「${link.name}」`,
       );
+    } catch {
+      showToast("网络请求失败，切换状态未成功。", "error");
     } finally {
       setBusyLinkId(null);
     }
@@ -347,6 +404,11 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
         { method: "DELETE" },
       );
 
+      if (response.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+
       if (!response.ok) {
         const payload = (await response.json().catch(() => ({}))) as { error?: string };
         showToast(payload.error ?? "删除短链失败。", "error");
@@ -359,6 +421,8 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
       setDeleteTarget(null);
       await refreshStats(true);
       showToast(`已删除推广短链「${target.link.name}」`);
+    } catch {
+      showToast("网络请求失败，删除短链未成功。", "error");
     } finally {
       setBusyLinkId(null);
     }
@@ -383,6 +447,11 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
               <div className="brand-title-row">
                 <h1>GeoLink 地域分流管理平台</h1>
                 <span className="env-pill">流量分发控制台</span>
+                {authMode === "open_dev" ? (
+                  <span className="env-pill env-pill-warn" title="本地开发未配置 ADMIN_PASSWORD，上线前请设置环境变量">
+                    开发免密模式
+                  </span>
+                ) : null}
               </div>
               <p className="brand-subtitle">
                 全球推广短链调度、区域白名单策略与实时访问监控
@@ -430,6 +499,16 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
               </svg>
               新建推广短链
             </button>
+            {authMode === "enabled" ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={isLoggingOut}
+                onClick={() => void handleLogout()}
+              >
+                {isLoggingOut ? "退出中..." : "退出登录"}
+              </button>
+            ) : null}
           </div>
         </div>
       </header>
@@ -1023,20 +1102,6 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
         </section>
       </main>
 
-      {/* Create / Edit Modal */}
-      <LinkFormModal
-        open={formOpen}
-        mode={formMode}
-        initialLink={editingLink}
-        countryOptions={countryOptions}
-        countryGroups={countryGroups}
-        onClose={() => setFormOpen(false)}
-        onSuccess={async (message) => {
-          await refreshStats(true);
-          showToast(message);
-        }}
-      />
-
       {/* Detail Slide-over Drawer */}
       <LinkDetailDrawer
         item={activeDetailItem}
@@ -1048,6 +1113,21 @@ export function Dashboard({ countryOptions, countryGroups }: DashboardProps) {
         onToggleStatus={(link) => void handleToggleStatus(link)}
         onDelete={(item) => setDeleteTarget(item)}
         isBusy={busyLinkId !== null && busyLinkId === activeDetailItem?.link.id}
+        disableEscape={formOpen || Boolean(deleteTarget)}
+      />
+
+      {/* Create / Edit Modal (rendered after drawer and with higher z-index) */}
+      <LinkFormModal
+        open={formOpen}
+        mode={formMode}
+        initialLink={editingLink}
+        countryOptions={countryOptions}
+        onClose={() => setFormOpen(false)}
+        onUnauthorized={handleUnauthorized}
+        onSuccess={async (message) => {
+          await refreshStats(true);
+          showToast(message);
+        }}
       />
 
       {/* Delete Confirm Modal */}

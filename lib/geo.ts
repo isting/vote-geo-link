@@ -1,16 +1,5 @@
-import type { NextRequest } from "next/server";
-
-const COUNTRY_HEADER_PRIORITY = [
-  "cf-ipcountry",
-  "x-vercel-ip-country",
-  "cloudfront-viewer-country",
-  "fastly-client-country"
-];
-
-const ASN_HEADER_PRIORITY = ["cf-ipasn", "x-asn", "x-vercel-ip-asn"];
-
-const PRIVATE_IP =
-  /^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|::1|fc|fd|fe80)/i;
+import { isIP } from "node:net";
+import { getTrustedIngressHeaders } from "./ingress";
 
 /** Indian mobile & consumer broadband ASNs that should never be flagged as datacenter/VPN. */
 const TRUSTED_CARRIER_ASNS = new Set<number>([
@@ -43,7 +32,7 @@ const DATACENTER_OR_VPN_ASNS = new Set<number>([
 ]);
 
 const DATACENTER_OR_VPN_KEYWORDS =
-  /\b(amazon|aws|google cloud|microsoft azure|microsoft corporation|digitalocean|linode|vultr|choopa|hetzner|ovh|oracle cloud|alibaba|aliyun|tencent cloud|huawei cloud|m247|datacamp|datapacket|packethub|nordvpn|expressvpn|surfshark|protonvpn|proton ag|mullvad|windscribe|cyberghost|private internet access|hotspot shield|cloudflare warp|vpn|proxy|tor exit|hosting|datacenter|data center|colocation|vps|cloud server|serverius|contabo|leaseweb|scaleway|kamatera|zenlayer|psychz|quadranet|sharktech|frantech|buyvm|hostinger|hostwinds|ionos|godaddy|rackspace|softlayer|ibm cloud|choopa|akamai technologies|fastly)\b/i;
+  /\b(amazon|aws|google cloud|microsoft azure|microsoft corporation|digitalocean|linode|vultr|choopa|hetzner|ovh|oracle cloud|alibaba|aliyun|tencent cloud|huawei cloud|m247|datacamp|datapacket|packethub|nordvpn|expressvpn|surfshark|protonvpn|proton ag|mullvad|windscribe|cyberghost|private internet access|hotspot shield|cloudflare warp|vpn|proxy|tor exit|hosting|datacenter|data center|colocation|vps|cloud server|serverius|contabo|leaseweb|scaleway|kamatera|zenlayer|psychz|quadranet|sharktech|frantech|buyvm|hostinger|hostwinds|ionos|godaddy|rackspace|softlayer|ibm cloud|akamai technologies|fastly)\b/i;
 
 export type GeoIntelligence = {
   ip: string;
@@ -51,235 +40,220 @@ export type GeoIntelligence = {
   asn: number | null;
   org: string;
   isp: string;
+  hasNetworkInfo: boolean;
   isDatacenterOrVpn: boolean;
   isTrustedCarrier: boolean;
-  source: "header" | "ipwho" | "private" | "fallback";
+  source: "header" | "ipwho" | "country-is" | "private" | "fallback";
 };
 
-type CachedGeoRecord = {
-  countryCode: string;
-  asn: number | null;
-  org: string;
-  isp: string;
-  expiresAt: number;
+type GeoRecord = Pick<GeoIntelligence, "countryCode" | "asn" | "org" | "isp"> & {
+  source: "ipwho" | "country-is";
 };
 
-/** Short-lived cache so the same visitor IP is not looked up on every click. */
-const geoCache = new Map<string, CachedGeoRecord>();
-const CACHE_TTL_MS = 10 * 60 * 1000;
+const globalForGeo = globalThis as typeof globalThis & {
+  __geoLinkLookups?: {
+    cache: Map<string, { record: GeoRecord | null; expiresAt: number }>;
+    pending: Map<string, Promise<GeoRecord | null>>;
+    pausedUntil: number;
+  };
+};
+const lookups = globalForGeo.__geoLinkLookups ??= {
+  cache: new Map(),
+  pending: new Map(),
+  pausedUntil: 0
+};
+const NETWORK_TTL_MS = 10 * 60 * 1000;
+const RETRY_TTL_MS = 30 * 1000;
 const MAX_CACHE_ENTRIES = 5000;
 
-function setCachedGeo(ip: string, record: Omit<CachedGeoRecord, "expiresAt">) {
-  const now = Date.now();
-  if (geoCache.size >= MAX_CACHE_ENTRIES) {
-    for (const [key, entry] of geoCache) {
-      if (entry.expiresAt <= now) {
-        geoCache.delete(key);
-      }
-    }
-    if (geoCache.size >= MAX_CACHE_ENTRIES) {
-      const oldestKey = geoCache.keys().next().value;
-      if (oldestKey) {
-        geoCache.delete(oldestKey);
-      }
-    }
-  }
-  geoCache.set(ip, { ...record, expiresAt: now + CACHE_TTL_MS });
+function hasNetworkInfo(network: Pick<GeoIntelligence, "asn" | "org" | "isp">) {
+  return network.asn !== null || Boolean(network.org || network.isp);
 }
 
-export function classifyNetwork(asn: number | null, org: string, isp: string) {
-  const combined = `${org} ${isp}`.trim();
+function classifyNetwork(asn: number | null, org: string, isp: string) {
+  const combined = (org + " " + isp).trim();
   const isTrustedCarrier =
     (asn !== null && TRUSTED_CARRIER_ASNS.has(asn)) ||
-    (combined.length > 0 && TRUSTED_CARRIER_KEYWORDS.test(combined));
-
-  if (isTrustedCarrier) {
-    return { isTrustedCarrier: true, isDatacenterOrVpn: false };
-  }
-
-  const isDatacenterOrVpn =
+    TRUSTED_CARRIER_KEYWORDS.test(combined);
+  const isDatacenterOrVpn = !isTrustedCarrier && (
     (asn !== null && DATACENTER_OR_VPN_ASNS.has(asn)) ||
-    (combined.length > 0 && DATACENTER_OR_VPN_KEYWORDS.test(combined));
-
-  return { isTrustedCarrier: false, isDatacenterOrVpn };
-}
-
-export function getClientIp(request: NextRequest) {
-  const forwardedFor = request.headers.get("x-forwarded-for");
-  const firstForwardedIp = forwardedFor?.split(",")[0];
-
-  return normalizeIp(
-    request.headers.get("cf-connecting-ip") ??
-      firstForwardedIp ??
-      request.headers.get("x-real-ip") ??
-      "unknown"
+    DATACENTER_OR_VPN_KEYWORDS.test(combined)
   );
+
+  return { isTrustedCarrier, isDatacenterOrVpn };
 }
 
-function normalizeIp(value: string) {
-  let ip = value.trim().replace(/^"|"$/g, "");
+function normalizeIp(value: string | null): string {
+  const ip = value?.trim() ?? "";
+  if (isIP(ip) === 4) return ip;
+  if (isIP(ip) !== 6) return "unknown";
 
-  // Proxies may format addresses as "[IPv6]:port" or IPv4:port.
-  const bracketedIpv6 = ip.match(/^\[([^\]]+)](?::\d+)?$/);
-  if (bracketedIpv6) {
-    ip = bracketedIpv6[1];
-  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(ip)) {
-    ip = ip.slice(0, ip.lastIndexOf(":"));
+  const canonical = new URL("http://[" + ip.split("%")[0] + "]").hostname.slice(1, -1);
+  const mapped = canonical.match(/^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/);
+  if (!mapped) return canonical;
+  const first = Number.parseInt(mapped[1], 16);
+  const last = Number.parseInt(mapped[2], 16);
+  return [first >> 8, first & 255, last >> 8, last & 255].join(".");
+}
+
+function isPrivateOrUnknown(ip: string): boolean {
+  if (ip === "unknown" || ip === "::" || ip === "::1") return true;
+  if (ip.includes(":")) {
+    const first = Number.parseInt(ip.split(":")[0], 16);
+    return (first & 0xfe00) === 0xfc00 ||
+      (first & 0xffc0) === 0xfe80 ||
+      (first & 0xff00) === 0xff00;
   }
 
-  return ip.replace(/^::ffff:/i, "") || "unknown";
+  const [first, second] = ip.split(".").map(Number);
+  return first === 0 || first === 10 ||
+    (first === 100 && second >= 64 && second <= 127) ||
+    first === 127 ||
+    (first === 169 && second === 254) ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) ||
+    first >= 224;
 }
 
-function isPrivateOrUnknown(ip: string) {
-  return ip === "unknown" || PRIVATE_IP.test(ip);
+export function getClientIp(request: Request) {
+  return normalizeIp(getTrustedIngressHeaders(request)?.get("x-real-ip") ?? null);
 }
 
-function getHeaderCountry(request: NextRequest): string | null {
-  for (const header of COUNTRY_HEADER_PRIORITY) {
-    const country = request.headers.get(header)?.trim().toUpperCase();
-    if (country && /^[A-Z]{2}$/.test(country) && country !== "XX") {
-      return country;
-    }
-  }
-  return null;
+function parseCountry(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const country = value.trim().toUpperCase();
+  return /^[A-Z]{2}$/.test(country) && country !== "XX" && country !== "ZZ"
+    ? country
+    : null;
 }
 
-function getHeaderAsn(request: NextRequest): number | null {
-  for (const header of ASN_HEADER_PRIORITY) {
-    const raw = request.headers.get(header)?.trim();
-    if (!raw) continue;
-    const numeric = Number(raw.replace(/^AS/i, ""));
-    if (Number.isInteger(numeric) && numeric > 0) {
-      return numeric;
-    }
-  }
-  return null;
+function parseAsn(value: unknown): number | null {
+  if (typeof value === "string" && !/^(?:AS)?[0-9]+$/i.test(value.trim())) return null;
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const number = Number(String(value).trim().replace(/^AS/i, ""));
+  return Number.isInteger(number) && number > 0 && number <= 4294967295 ? number : null;
 }
 
-async function lookupGeoByIp(ip: string): Promise<Omit<CachedGeoRecord, "expiresAt"> | null> {
-  const cached = geoCache.get(ip);
-  if (cached && cached.expiresAt > Date.now()) {
-    return {
-      countryCode: cached.countryCode,
-      asn: cached.asn,
-      org: cached.org,
-      isp: cached.isp
-    };
-  }
+function pausePrimaryProvider(retryAfter: string | null) {
+  const seconds = retryAfter && /^\d+$/.test(retryAfter)
+    ? Number(retryAfter)
+    : (Date.parse(retryAfter ?? "") - Date.now()) / 1000;
+  const delay = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : RETRY_TTL_MS;
+  const retryAt = Date.now() + Math.min(delay, 24 * 60 * 60 * 1000);
+  lookups.pausedUntil = Math.max(lookups.pausedUntil, retryAt);
+}
+
+async function lookupNetwork(ip: string): Promise<GeoRecord | null> {
+  if (Date.now() < lookups.pausedUntil) return null;
+  const apiKey = process.env.IPWHOIS_API_KEY?.trim();
+  const host = apiKey ? "ipwhois.pro" : "ipwho.is";
+  const url = new URL("https://" + host + "/" + encodeURIComponent(ip));
+  if (apiKey) url.searchParams.set("key", apiKey);
+  url.searchParams.set("fields", "success,country_code,connection");
 
   try {
-    const response = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
-      signal: AbortSignal.timeout(3000)
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(3000),
+      cache: "no-store",
+      redirect: "error"
     });
-
     if (!response.ok) {
+      if (response.status === 429) pausePrimaryProvider(response.headers.get("retry-after"));
+      console.warn("[geo] Primary lookup returned HTTP " + response.status);
       return null;
     }
 
     const data = (await response.json()) as {
       success?: boolean;
       country_code?: string;
-      connection?: {
-        asn?: number;
-        org?: string;
-        isp?: string;
-      };
+      connection?: { asn?: number; org?: string; isp?: string };
     };
+    const countryCode = parseCountry(data.country_code);
+    if (!data.success || !countryCode) return null;
 
-    const countryCode =
-      data.success && data.country_code && /^[A-Z]{2}$/i.test(data.country_code)
-        ? data.country_code.toUpperCase()
-        : "ZZ";
+    return {
+      countryCode,
+      asn: parseAsn(data.connection?.asn),
+      org: typeof data.connection?.org === "string" ? data.connection.org.trim() : "",
+      isp: typeof data.connection?.isp === "string" ? data.connection.isp.trim() : "",
+      source: "ipwho"
+    };
+  } catch {
+    console.warn("[geo] Primary lookup failed");
+    return null;
+  }
+}
 
-    const asn =
-      typeof data.connection?.asn === "number" && Number.isInteger(data.connection.asn)
-        ? data.connection.asn
-        : null;
-    const org = typeof data.connection?.org === "string" ? data.connection.org.trim() : "";
-    const isp = typeof data.connection?.isp === "string" ? data.connection.isp.trim() : "";
-
-    const record = { countryCode, asn, org, isp };
-    setCachedGeo(ip, record);
-    return record;
+async function lookupCountryFallback(ip: string): Promise<GeoRecord | null> {
+  try {
+    const response = await fetch("https://api.country.is/" + encodeURIComponent(ip), {
+      signal: AbortSignal.timeout(2500),
+      cache: "no-store",
+      redirect: "error"
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as { country?: string };
+    const countryCode = parseCountry(data.country);
+    return countryCode ? { countryCode, asn: null, org: "", isp: "", source: "country-is" } : null;
   } catch {
     return null;
   }
 }
 
-/**
- * Resolve visitor country and optional network/ASN intelligence.
- * When `requireNetworkInfo` is true (smart/strict modes), also checks ASN/ISP even if a CDN country header exists.
- */
-export async function getGeoIntelligenceFromRequest(
-  request: NextRequest,
-  options?: { requireNetworkInfo?: boolean }
-): Promise<GeoIntelligence> {
-  const ip = getClientIp(request);
-  const headerCountry = getHeaderCountry(request);
-  const headerAsn = getHeaderAsn(request);
-  const requireNetworkInfo = Boolean(options?.requireNetworkInfo);
+async function lookupGeoByIp(ip: string): Promise<GeoRecord | null> {
+  const { cache, pending } = lookups;
+  const cached = cache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) return cached.record;
+  if (cached) cache.delete(ip);
 
-  // Fast path: CDN header is sufficient when network/ASN intelligence is not needed.
-  if (headerCountry && !requireNetworkInfo) {
-    const net = classifyNetwork(headerAsn, "", "");
-    return {
-      ip,
-      countryCode: headerCountry,
-      asn: headerAsn,
-      org: "",
-      isp: "",
-      ...net,
-      source: "header"
-    };
+  const existing = pending.get(ip);
+  if (existing) return existing;
+
+  const lookup = (async () => {
+    const record = await lookupNetwork(ip) ?? await lookupCountryFallback(ip);
+    if (cache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest) cache.delete(oldest);
+    }
+    const ttl = record && hasNetworkInfo(record) ? NETWORK_TTL_MS : RETRY_TTL_MS;
+    cache.set(ip, { record, expiresAt: Date.now() + ttl });
+    return record;
+  })();
+  pending.set(ip, lookup);
+
+  try {
+    return await lookup;
+  } finally {
+    pending.delete(ip);
   }
-
-  if (isPrivateOrUnknown(ip)) {
-    const net = classifyNetwork(headerAsn, "", "");
-    return {
-      ip,
-      countryCode: headerCountry ?? "ZZ",
-      asn: headerAsn,
-      org: "",
-      isp: "",
-      ...net,
-      source: headerCountry ? "header" : "private"
-    };
-  }
-
-  const lookedUp = await lookupGeoByIp(ip);
-
-  if (lookedUp) {
-    const asn = lookedUp.asn ?? headerAsn;
-    const countryCode = headerCountry ?? lookedUp.countryCode;
-    const net = classifyNetwork(asn, lookedUp.org, lookedUp.isp);
-    return {
-      ip,
-      countryCode,
-      asn,
-      org: lookedUp.org,
-      isp: lookedUp.isp,
-      ...net,
-      source: headerCountry ? "header" : "ipwho"
-    };
-  }
-
-  // Graceful fallback if ipwho.is timed out or returned non-2xx.
-  const net = classifyNetwork(headerAsn, "", "");
-  return {
-    ip,
-    countryCode: headerCountry ?? "ZZ",
-    asn: headerAsn,
-    org: "",
-    isp: "",
-    ...net,
-    source: headerCountry ? "header" : "fallback"
-  };
 }
 
-/** Backward-compatible helper returning only the 2-letter visitor country code. */
-export async function getCountryFromRequest(request: NextRequest) {
-  const geo = await getGeoIntelligenceFromRequest(request, {
-    requireNetworkInfo: false
-  });
-  return geo.countryCode;
+export async function getGeoIntelligenceFromRequest(
+  request: Request,
+  options?: { requireNetworkInfo?: boolean }
+): Promise<GeoIntelligence> {
+  const ingress = getTrustedIngressHeaders(request);
+  const ip = normalizeIp(ingress?.get("x-real-ip") ?? null);
+  const cdn = process.env.TRUST_CDN_HEADERS === "true" ? ingress : null;
+  const headerCountry = parseCountry(cdn?.get("x-geolink-country"));
+  const headerAsn = parseAsn(cdn?.get("x-geolink-asn"));
+  const isPrivate = isPrivateOrUnknown(ip);
+  const needsLookup = !isPrivate && (
+    !headerCountry || (options?.requireNetworkInfo && headerAsn === null)
+  );
+  const record = needsLookup ? await lookupGeoByIp(ip) : null;
+  const network = {
+    asn: record?.asn ?? headerAsn,
+    org: record?.org ?? "",
+    isp: record?.isp ?? ""
+  };
+
+  return {
+    ip,
+    countryCode: headerCountry ?? record?.countryCode ?? "ZZ",
+    ...network,
+    hasNetworkInfo: hasNetworkInfo(network),
+    ...classifyNetwork(network.asn, network.org, network.isp),
+    source: headerCountry ? "header" : record?.source ?? (isPrivate ? "private" : "fallback")
+  };
 }

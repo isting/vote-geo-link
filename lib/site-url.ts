@@ -1,5 +1,3 @@
-import type { NextRequest } from "next/server";
-
 function cleanBaseUrl(value: string) {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -12,7 +10,7 @@ function cleanBaseUrl(value: string) {
 
   try {
     const url = new URL(candidate);
-    if (!["http:", "https:"].includes(url.protocol)) {
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
       return null;
     }
     return url.origin;
@@ -21,31 +19,14 @@ function cleanBaseUrl(value: string) {
   }
 }
 
-function firstHeaderValue(value: string | null) {
-  return value?.split(",")[0]?.trim() ?? "";
-}
-
-export function getRequestOrigin(request: NextRequest) {
-  const configuredOrigin =
+export function getConfiguredSiteOrigin() {
+  return (
     cleanBaseUrl(process.env.APP_BASE_URL ?? "") ??
-    cleanBaseUrl(process.env.NEXT_PUBLIC_APP_URL ?? "");
-
-  if (configuredOrigin) {
-    return configuredOrigin;
-  }
-
-  const forwardedHost = firstHeaderValue(request.headers.get("x-forwarded-host"));
-  const host = forwardedHost || firstHeaderValue(request.headers.get("host"));
-  const forwardedProto = firstHeaderValue(request.headers.get("x-forwarded-proto"));
-  const protocol = forwardedProto || request.nextUrl.protocol.replace(":", "") || "https";
-
-  if (host) {
-    return `${protocol}://${host}`;
-  }
-
-  return request.nextUrl.origin;
+    cleanBaseUrl(process.env.NEXT_PUBLIC_APP_URL ?? "")
+  );
 }
 
-export function createSiteUrl(request: NextRequest, path: string) {
-  return new URL(path, getRequestOrigin(request));
+export function createSiteUrl(path: `/${string}`) {
+  const origin = getConfiguredSiteOrigin();
+  return origin ? `${origin}${path}` : path;
 }

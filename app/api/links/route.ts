@@ -1,59 +1,91 @@
 import { NextResponse } from "next/server";
+import { checkApiAdminAuth } from "@/lib/auth";
 import { COUNTRY_CODES } from "@/lib/countries";
 import { createCampaignLink, listLinks } from "@/lib/db";
 import { isVerificationMode, type VerificationMode } from "@/lib/types";
 import { parseExpiresAt, parseSafePublicUrl } from "@/lib/url-safety";
 
-export async function GET() {
-  return NextResponse.json({ links: await listLinks() });
+export const dynamic = "force-dynamic";
+
+function jsonNoStore(payload: unknown, status = 200) {
+  const response = NextResponse.json(payload, { status });
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
+
+export async function GET(request: Request) {
+  const auth = checkApiAdminAuth(request);
+  if (!auth.ok) return auth.response;
+
+  return jsonNoStore({ links: await listLinks() });
 }
 
 export async function POST(request: Request) {
-  let body: {
-    name?: string;
-    targetUrl?: string;
-    allowedCountries?: string[];
-    verificationMode?: string;
-    expiresAt?: string | null;
-  };
+  const auth = checkApiAdminAuth(request);
+  if (!auth.ok) return auth.response;
 
+  let rawBody: unknown;
   try {
-    body = (await request.json()) as typeof body;
+    rawBody = await request.json();
   } catch {
-    return NextResponse.json({ error: "请求体不是有效的 JSON。" }, { status: 400 });
+    return jsonNoStore({ error: "请求体不是有效的 JSON。" }, 400);
   }
 
-  const parsedUrl = parseSafePublicUrl(body.targetUrl ?? "");
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return jsonNoStore({ error: "请求体必须为 JSON 对象。" }, 400);
+  }
 
+  const body = rawBody as {
+    name?: unknown;
+    targetUrl?: unknown;
+    allowedCountries?: unknown;
+    verificationMode?: unknown;
+    expiresAt?: unknown;
+  };
+
+  if (typeof body.targetUrl !== "string") {
+    return jsonNoStore({ error: "请输入有效的网址。" }, 400);
+  }
+
+  const parsedUrl = parseSafePublicUrl(body.targetUrl);
   if (!parsedUrl.ok) {
-    return NextResponse.json({ error: parsedUrl.error }, { status: 400 });
+    return jsonNoStore({ error: parsedUrl.error }, 400);
   }
 
   const parsedExpiresAt = parseExpiresAt(body.expiresAt);
   if (!parsedExpiresAt.ok) {
-    return NextResponse.json({ error: parsedExpiresAt.error }, { status: 400 });
+    return jsonNoStore({ error: parsedExpiresAt.error }, 400);
+  }
+
+  if (!Array.isArray(body.allowedCountries)) {
+    return jsonNoStore({ error: "国家列表格式无效。" }, 400);
   }
 
   const allowedCountries = Array.from(
-    new Set((body.allowedCountries ?? []).map((code) => code.toUpperCase()))
+    new Set(
+      body.allowedCountries
+        .filter((code): code is string => typeof code === "string")
+        .map((code) => code.trim().toUpperCase())
+    )
   ).filter((code) => COUNTRY_CODES.has(code));
 
   if (allowedCountries.length === 0) {
-    return NextResponse.json(
-      { error: "请至少选择一个允许访问的国家或地区。" },
-      { status: 400 }
-    );
+    return jsonNoStore({ error: "请至少选择一个允许访问的国家或地区。" }, 400);
   }
 
   let verificationMode: VerificationMode = "smart";
   if (body.verificationMode !== undefined) {
     if (!isVerificationMode(body.verificationMode)) {
-      return NextResponse.json(
+      return jsonNoStore(
         { error: "地域判断模式无效，仅支持 fast / smart / strict。" },
-        { status: 400 }
+        400
       );
     }
     verificationMode = body.verificationMode;
+  }
+
+  if (body.name !== undefined && typeof body.name !== "string") {
+    return jsonNoStore({ error: "推广名称格式无效。" }, 400);
   }
 
   const link = await createCampaignLink({
@@ -64,5 +96,5 @@ export async function POST(request: Request) {
     expiresAt: parsedExpiresAt.expiresAt
   });
 
-  return NextResponse.json({ link }, { status: 201 });
+  return jsonNoStore({ link }, 201);
 }

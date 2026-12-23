@@ -8,6 +8,8 @@ import {
 } from "@/lib/geo-rules";
 import { createSiteUrl } from "@/lib/site-url";
 
+export const dynamic = "force-dynamic";
+
 const FALLBACK_PATH = "/unavailable";
 const DEVICE_COOKIE_NAME = "_vgl_did";
 
@@ -23,10 +25,7 @@ export async function POST(
 ) {
   const { slug } = await context.params;
   const link = await getLinkBySlug(slug);
-  const fallbackUrl = createSiteUrl(
-    request,
-    `${FALLBACK_PATH}?ref=${encodeURIComponent(slug)}`
-  ).toString();
+  const fallbackUrl = createSiteUrl(`${FALLBACK_PATH}?ref=${encodeURIComponent(slug)}`);
 
   if (!link || link.status !== "active") {
     return jsonNoStore({ ok: false, redirectUrl: fallbackUrl });
@@ -36,16 +35,25 @@ export async function POST(
     return jsonNoStore({ ok: false, redirectUrl: fallbackUrl });
   }
 
-  let body: {
-    token?: string;
-    signals?: ClientSignals;
-  };
-
+  let rawBody: unknown;
   try {
-    body = (await request.json()) as typeof body;
+    rawBody = await request.json();
   } catch {
     return jsonNoStore({ ok: false, redirectUrl: fallbackUrl }, 400);
   }
+
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return jsonNoStore({ ok: false, redirectUrl: fallbackUrl }, 400);
+  }
+
+  const body = rawBody as {
+    token?: unknown;
+    signals?: unknown;
+  };
+  const signals: ClientSignals =
+    body.signals && typeof body.signals === "object" && !Array.isArray(body.signals)
+      ? (body.signals as ClientSignals)
+      : {};
 
   const geo = await getGeoIntelligenceFromRequest(request, {
     requireNetworkInfo: true
@@ -55,13 +63,17 @@ export async function POST(
 
   const verifiedToken =
     typeof body.token === "string"
-      ? verifyVerificationToken(body.token, { slug: link.slug, ip: geo.ip })
+      ? verifyVerificationToken(body.token, {
+          slug: link.slug,
+          ip: geo.ip,
+          countryCode: geo.countryCode
+        })
       : ({ ok: false } as const);
 
   const cookieDeviceId = request.cookies.get(DEVICE_COOKIE_NAME)?.value?.trim() ?? "";
   const signalDeviceHash =
-    typeof body.signals?.deviceHash === "string"
-      ? body.signals.deviceHash.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)
+    typeof signals.deviceHash === "string"
+      ? signals.deviceHash.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)
       : "";
   const deviceHash = cookieDeviceId || signalDeviceHash;
 
@@ -75,14 +87,14 @@ export async function POST(
       referer: request.headers.get("referer") ?? "",
       verificationMode: link.verificationMode,
       blockReason: "invalid_token",
-      timezone: typeof body.signals?.timezone === "string" ? body.signals.timezone : "",
+      timezone: typeof signals.timezone === "string" ? signals.timezone : "",
       isp: geo.isp || geo.org,
       deviceHash
     });
     return jsonNoStore({ ok: false, redirectUrl: fallbackUrl }, 403);
   }
 
-  // Check impossible travel against both cookie device ID and client fingerprint hash.
+  // Check impossible travel against cookie device ID (and fallback fingerprint if present).
   let recentForeignCountry: string | null = null;
   if (cookieDeviceId) {
     recentForeignCountry = await hasRecentForeignVisit(
@@ -101,7 +113,7 @@ export async function POST(
     mode: link.verificationMode,
     allowedCountries: link.allowedCountries,
     geo,
-    signals: body.signals,
+    signals,
     acceptLanguageHeader,
     recentForeignCountry
   });
@@ -115,7 +127,7 @@ export async function POST(
     referer: verifiedToken.referer || (request.headers.get("referer") ?? ""),
     verificationMode: link.verificationMode,
     blockReason: outcome.blockReason,
-    timezone: typeof body.signals?.timezone === "string" ? body.signals.timezone : "",
+    timezone: typeof signals.timezone === "string" ? signals.timezone : "",
     isp: geo.isp || geo.org,
     deviceHash
   });

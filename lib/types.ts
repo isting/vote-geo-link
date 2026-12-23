@@ -6,6 +6,7 @@ export type VisitDecision = "allowed" | "fallback";
 
 export type BlockReason =
   | "country_blocked"
+  | "network_unavailable"
   | "datacenter_vpn"
   | "timezone_mismatch"
   | "language_mismatch"
@@ -48,6 +49,13 @@ export type VisitEvent = {
 export type DatabaseShape = {
   links: CampaignLink[];
   visits: VisitEvent[];
+  archivedVisits?: Record<string, {
+    allowedVisits: number;
+    fallbackVisits: number;
+    lastVisitAt: string;
+    countries: LinkStats["countries"];
+    recentTimestamps: number[];
+  }>;
 };
 
 export type LinkStats = {

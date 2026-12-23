@@ -47,6 +47,7 @@ export const VERIFICATION_MODE_MAP: Record<VerificationMode, VerificationModeMet
 
 export const BLOCK_REASON_LABELS: Record<BlockReason, string> = {
   country_blocked: "IP 国家不在白名单",
+  network_unavailable: "暂时无法核验 IP 网络类型",
   datacenter_vpn: "机房 / 商业 VPN 网络",
   timezone_mismatch: "设备时区与目标国不符",
   language_mismatch: "设备语言与目标国冲突",

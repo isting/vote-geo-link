@@ -17,6 +17,7 @@ type LinkDetailDrawerProps = {
   onToggleStatus: (link: CampaignLink) => void;
   onDelete: (item: LinkStats) => void;
   isBusy: boolean;
+  disableEscape?: boolean;
 };
 
 function formatDateTime(iso: string | null) {
@@ -65,9 +66,10 @@ export function LinkDetailDrawer({
   onToggleStatus,
   onDelete,
   isBusy,
+  disableEscape = false,
 }: LinkDetailDrawerProps) {
   useEffect(() => {
-    if (!item) return;
+    if (!item || disableEscape) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
         onClose();
@@ -75,7 +77,7 @@ export function LinkDetailDrawer({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [item, onClose]);
+  }, [item, disableEscape, onClose]);
 
   if (!item) return null;
 
