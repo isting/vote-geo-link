@@ -1,9 +1,20 @@
 import { createHash, randomBytes, randomUUID } from "crypto";
-import { mkdir, readFile, writeFile } from "fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "fs/promises";
 import path from "path";
-import type { CampaignLink, DatabaseShape, LinkStats, VisitDecision, VisitEvent } from "./types";
+import {
+  isVerificationMode,
+  type BlockReason,
+  type CampaignLink,
+  type DatabaseShape,
+  type LinkStats,
+  type LinkStatus,
+  type VerificationMode,
+  type VisitDecision,
+  type VisitEvent
+} from "./types";
 
 const DB_PATH = path.join(process.cwd(), "data", "db.json");
+const MAX_VISITS = 10000;
 
 const DEMO_LINK: CampaignLink = {
   id: "demo-link",
@@ -11,30 +22,105 @@ const DEMO_LINK: CampaignLink = {
   name: "印度推广示例",
   targetUrl: "https://example.com/india-campaign",
   allowedCountries: ["IN"],
+  verificationMode: "smart",
   status: "active",
   createdAt: new Date(0).toISOString(),
   expiresAt: null
 };
 
-async function ensureDb() {
+function normalizeLink(raw: Partial<CampaignLink>): CampaignLink {
+  return {
+    id: String(raw.id ?? randomUUID()),
+    slug: String(raw.slug ?? createSlug()),
+    name: String(raw.name ?? "未命名推广"),
+    targetUrl: String(raw.targetUrl ?? ""),
+    allowedCountries: Array.isArray(raw.allowedCountries)
+      ? raw.allowedCountries.map((c) => String(c).toUpperCase())
+      : [],
+    verificationMode: isVerificationMode(raw.verificationMode)
+      ? raw.verificationMode
+      : "fast",
+    status: raw.status === "disabled" ? "disabled" : "active",
+    createdAt: String(raw.createdAt ?? new Date().toISOString()),
+    expiresAt: typeof raw.expiresAt === "string" ? raw.expiresAt : null
+  };
+}
+
+const globalForDb = globalThis as typeof globalThis & {
+  __geoLinkDbQueue?: Promise<unknown>;
+};
+
+function withWriteLock<T>(task: () => Promise<T>): Promise<T> {
+  const previous = globalForDb.__geoLinkDbQueue ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(task);
+  globalForDb.__geoLinkDbQueue = next.catch(() => undefined);
+  return next;
+}
+
+async function renameWithRetry(from: string, to: string, attempts = 5) {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const retryable = code === "EPERM" || code === "EBUSY" || code === "EACCES";
+      if (!retryable || i === attempts - 1) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * (i + 1)));
+    }
+  }
+}
+
+async function writeDbAtomic(db: DatabaseShape) {
   await mkdir(path.dirname(DB_PATH), { recursive: true });
+  const tempPath = `${DB_PATH}.${process.pid}.${randomUUID()}.tmp`;
+  const payload = `${JSON.stringify(db, null, 2)}\n`;
 
   try {
-    await readFile(DB_PATH, "utf8");
-  } catch {
-    await writeDb({ links: [DEMO_LINK], visits: [] });
+    await writeFile(tempPath, payload, "utf8");
+    await renameWithRetry(tempPath, DB_PATH);
+  } catch (error) {
+    await unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function readDbUnlocked(): Promise<DatabaseShape> {
+  try {
+    const raw = await readFile(DB_PATH, "utf8");
+    const parsed = JSON.parse(raw) as Partial<DatabaseShape>;
+    return {
+      links: Array.isArray(parsed.links) ? parsed.links.map(normalizeLink) : [],
+      visits: Array.isArray(parsed.visits) ? parsed.visits : []
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      const initial: DatabaseShape = { links: [DEMO_LINK], visits: [] };
+      await writeDbAtomic(initial);
+      return initial;
+    }
+    throw error;
   }
 }
 
 async function readDb(): Promise<DatabaseShape> {
-  await ensureDb();
-  const raw = await readFile(DB_PATH, "utf8");
-  return JSON.parse(raw) as DatabaseShape;
-}
-
-async function writeDb(db: DatabaseShape) {
-  await mkdir(path.dirname(DB_PATH), { recursive: true });
-  await writeFile(DB_PATH, `${JSON.stringify(db, null, 2)}\n`, "utf8");
+  // Wait for any in-flight write to finish so readers see a consistent snapshot.
+  await (globalForDb.__geoLinkDbQueue ?? Promise.resolve());
+  try {
+    const raw = await readFile(DB_PATH, "utf8");
+    const parsed = JSON.parse(raw) as Partial<DatabaseShape>;
+    return {
+      links: Array.isArray(parsed.links) ? parsed.links.map(normalizeLink) : [],
+      visits: Array.isArray(parsed.visits) ? parsed.visits : []
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return withWriteLock(() => readDbUnlocked());
+    }
+    throw error;
+  }
 }
 
 function createSlug() {
@@ -55,29 +141,114 @@ export async function createCampaignLink(input: {
   name: string;
   targetUrl: string;
   allowedCountries: string[];
+  verificationMode?: VerificationMode;
   expiresAt?: string | null;
 }) {
-  const db = await readDb();
-  let slug = createSlug();
+  return withWriteLock(async () => {
+    const db = await readDbUnlocked();
+    let slug = createSlug();
 
-  while (db.links.some((link) => link.slug === slug)) {
-    slug = createSlug();
+    while (db.links.some((link) => link.slug === slug)) {
+      slug = createSlug();
+    }
+
+    const link: CampaignLink = {
+      id: randomUUID(),
+      slug,
+      name: input.name.trim() || "未命名推广",
+      targetUrl: input.targetUrl,
+      allowedCountries: input.allowedCountries,
+      verificationMode: input.verificationMode ?? "smart",
+      status: "active",
+      createdAt: new Date().toISOString(),
+      expiresAt: input.expiresAt ?? null
+    };
+
+    db.links.push(link);
+    await writeDbAtomic(db);
+    return link;
+  });
+}
+
+export async function updateCampaignLink(
+  id: string,
+  patch: {
+    name?: string;
+    targetUrl?: string;
+    allowedCountries?: string[];
+    verificationMode?: VerificationMode;
+    status?: LinkStatus;
+    expiresAt?: string | null;
+  }
+) {
+  return withWriteLock(async () => {
+    const db = await readDbUnlocked();
+    const index = db.links.findIndex((link) => link.id === id);
+
+    if (index === -1) {
+      return null;
+    }
+
+    const current = db.links[index];
+    const updated: CampaignLink = {
+      ...current,
+      name:
+        patch.name !== undefined
+          ? patch.name.trim() || "未命名推广"
+          : current.name,
+      targetUrl: patch.targetUrl ?? current.targetUrl,
+      allowedCountries: patch.allowedCountries ?? current.allowedCountries,
+      verificationMode: patch.verificationMode ?? current.verificationMode,
+      status: patch.status ?? current.status,
+      expiresAt: patch.expiresAt !== undefined ? patch.expiresAt : current.expiresAt
+    };
+
+    db.links[index] = updated;
+    await writeDbAtomic(db);
+    return updated;
+  });
+}
+
+export async function deleteCampaignLink(id: string) {
+  return withWriteLock(async () => {
+    const db = await readDbUnlocked();
+    const exists = db.links.some((link) => link.id === id);
+
+    if (!exists) {
+      return false;
+    }
+
+    db.links = db.links.filter((link) => link.id !== id);
+    db.visits = db.visits.filter((visit) => visit.linkId !== id);
+    await writeDbAtomic(db);
+    return true;
+  });
+}
+
+export async function hasRecentForeignVisit(
+  deviceHash: string,
+  allowedCountries: string[],
+  windowMs = 30 * 60 * 1000
+): Promise<string | null> {
+  if (!deviceHash) return null;
+  const db = await readDb();
+  const cutoff = Date.now() - windowMs;
+
+  for (let i = db.visits.length - 1; i >= 0; i -= 1) {
+    const visit = db.visits[i];
+    if (new Date(visit.createdAt).getTime() < cutoff) {
+      break;
+    }
+    if (
+      visit.deviceHash === deviceHash &&
+      visit.countryCode !== "ZZ" &&
+      !allowedCountries.includes(visit.countryCode)
+    ) {
+      return visit.countryCode;
+    }
   }
 
-  const link: CampaignLink = {
-    id: randomUUID(),
-    slug,
-    name: input.name.trim() || "未命名推广",
-    targetUrl: input.targetUrl,
-    allowedCountries: input.allowedCountries,
-    status: "active",
-    createdAt: new Date().toISOString(),
-    expiresAt: input.expiresAt ?? null
-  };
-
-  db.links.push(link);
-  await writeDb(db);
-  return link;
+  return null;
 }
 
 export async function recordVisit(input: {
@@ -87,34 +258,68 @@ export async function recordVisit(input: {
   ip: string;
   userAgent: string;
   referer: string;
+  verificationMode?: VerificationMode;
+  blockReason?: BlockReason | null;
+  timezone?: string;
+  isp?: string;
+  deviceHash?: string;
 }) {
-  const db = await readDb();
-  const visit: VisitEvent = {
-    id: randomUUID(),
-    linkId: input.link.id,
-    slug: input.link.slug,
-    countryCode: input.countryCode,
-    decision: input.decision,
-    ipHash: createHash("sha256").update(input.ip).digest("hex").slice(0, 20),
-    userAgent: input.userAgent.slice(0, 300),
-    referer: input.referer.slice(0, 300),
-    createdAt: new Date().toISOString()
-  };
+  return withWriteLock(async () => {
+    const db = await readDbUnlocked();
+    const visit: VisitEvent = {
+      id: randomUUID(),
+      linkId: input.link.id,
+      slug: input.link.slug,
+      countryCode: input.countryCode,
+      decision: input.decision,
+      ipHash: createHash("sha256").update(input.ip).digest("hex").slice(0, 20),
+      userAgent: input.userAgent.slice(0, 300),
+      referer: input.referer.slice(0, 300),
+      createdAt: new Date().toISOString(),
+      verificationMode: input.verificationMode ?? input.link.verificationMode,
+      blockReason: input.blockReason ?? null,
+      ...(input.timezone ? { timezone: input.timezone.slice(0, 80) } : {}),
+      ...(input.isp ? { isp: input.isp.slice(0, 120) } : {}),
+      ...(input.deviceHash ? { deviceHash: input.deviceHash.slice(0, 32) } : {})
+    };
 
-  db.visits.push(visit);
-  await writeDb(db);
-  return visit;
+    db.visits.push(visit);
+    if (db.visits.length > MAX_VISITS) {
+      db.visits = db.visits.slice(-MAX_VISITS);
+    }
+
+    await writeDbAtomic(db);
+    return visit;
+  });
 }
 
 export async function getStats(): Promise<LinkStats[]> {
   const db = await readDb();
+  const cutoff24h = Date.now() - 24 * 60 * 60 * 1000;
 
   return db.links
     .map((link) => {
       const visits = db.visits.filter((visit) => visit.linkId === link.id);
-      const countryMap = new Map<string, { total: number; allowed: number; fallback: number }>();
+      const countryMap = new Map<
+        string,
+        { total: number; allowed: number; fallback: number }
+      >();
+
+      let allowedVisits = 0;
+      let fallbackVisits = 0;
+      let visits24h = 0;
 
       for (const visit of visits) {
+        if (visit.decision === "allowed") {
+          allowedVisits += 1;
+        } else {
+          fallbackVisits += 1;
+        }
+
+        if (new Date(visit.createdAt).getTime() >= cutoff24h) {
+          visits24h += 1;
+        }
+
         const current = countryMap.get(visit.countryCode) ?? {
           total: 0,
           allowed: 0,
@@ -126,18 +331,21 @@ export async function getStats(): Promise<LinkStats[]> {
         countryMap.set(visit.countryCode, current);
       }
 
+      const sortedVisits = visits
+        .slice()
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
       return {
         link,
         totalVisits: visits.length,
-        allowedVisits: visits.filter((visit) => visit.decision === "allowed").length,
-        fallbackVisits: visits.filter((visit) => visit.decision === "fallback").length,
+        allowedVisits,
+        fallbackVisits,
+        visits24h,
+        lastVisitAt: sortedVisits[0]?.createdAt ?? null,
         countries: Array.from(countryMap.entries())
           .map(([countryCode, counts]) => ({ countryCode, ...counts }))
           .sort((a, b) => b.total - a.total),
-        recentVisits: visits
-          .slice()
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-          .slice(0, 8)
+        recentVisits: sortedVisits.slice(0, 20)
       };
     })
     .sort((a, b) => b.link.createdAt.localeCompare(a.link.createdAt));

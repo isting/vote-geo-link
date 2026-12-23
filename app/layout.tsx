@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "地域分流短链",
-  description: "免费的地域识别推广短链，支持统一备用页和访问统计。"
+  title: "GeoLink 地域分流管理平台",
+  description: "企业级地域分流推广短链运营控制台，支持国家白名单调度、实时监控与精细化管理。"
 };
 
 export default function RootLayout({

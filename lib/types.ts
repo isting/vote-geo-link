@@ -1,6 +1,20 @@
 export type LinkStatus = "active" | "disabled";
 
+export type VerificationMode = "fast" | "smart" | "strict";
+
 export type VisitDecision = "allowed" | "fallback";
+
+export type BlockReason =
+  | "country_blocked"
+  | "datacenter_vpn"
+  | "timezone_mismatch"
+  | "language_mismatch"
+  | "automation_detected"
+  | "impossible_travel"
+  | "gps_denied"
+  | "gps_invalid"
+  | "gps_mismatch"
+  | "invalid_token";
 
 export type CampaignLink = {
   id: string;
@@ -8,6 +22,7 @@ export type CampaignLink = {
   name: string;
   targetUrl: string;
   allowedCountries: string[];
+  verificationMode: VerificationMode;
   status: LinkStatus;
   createdAt: string;
   expiresAt: string | null;
@@ -23,6 +38,11 @@ export type VisitEvent = {
   userAgent: string;
   referer: string;
   createdAt: string;
+  verificationMode?: VerificationMode;
+  blockReason?: BlockReason | null;
+  timezone?: string;
+  isp?: string;
+  deviceHash?: string;
 };
 
 export type DatabaseShape = {
@@ -35,6 +55,8 @@ export type LinkStats = {
   totalVisits: number;
   allowedVisits: number;
   fallbackVisits: number;
+  visits24h: number;
+  lastVisitAt: string | null;
   countries: Array<{
     countryCode: string;
     total: number;
@@ -43,3 +65,7 @@ export type LinkStats = {
   }>;
   recentVisits: VisitEvent[];
 };
+
+export function isVerificationMode(value: unknown): value is VerificationMode {
+  return value === "fast" || value === "smart" || value === "strict";
+}

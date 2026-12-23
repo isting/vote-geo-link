@@ -1,8 +1,20 @@
 import type { NextRequest } from "next/server";
 
 function cleanBaseUrl(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+    ? trimmed
+    : `https://${trimmed}`;
+
   try {
-    const url = new URL(value);
+    const url = new URL(candidate);
+    if (!["http:", "https:"].includes(url.protocol)) {
+      return null;
+    }
     return url.origin;
   } catch {
     return null;

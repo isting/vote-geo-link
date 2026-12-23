@@ -1,9 +1,214 @@
+import { randomBytes } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { getClientIp, getCountryFromRequest } from "@/lib/geo";
-import { getLinkBySlug, recordVisit } from "@/lib/db";
+import { getGeoIntelligenceFromRequest } from "@/lib/geo";
+import { createVerificationToken, evaluateVerification } from "@/lib/geo-rules";
+import { getLinkBySlug, hasRecentForeignVisit, recordVisit } from "@/lib/db";
 import { createSiteUrl } from "@/lib/site-url";
+import type { VerificationMode } from "@/lib/types";
 
 const FALLBACK_PATH = "/unavailable";
+const DEVICE_COOKIE_NAME = "_vgl_did";
+
+function getOrCreateDeviceId(request: NextRequest) {
+  const existing = request.cookies.get(DEVICE_COOKIE_NAME)?.value?.trim();
+  if (existing && /^[a-f0-9]{16,32}$/i.test(existing)) {
+    return { deviceId: existing, isNew: false };
+  }
+  return { deviceId: randomBytes(12).toString("hex"), isNew: true };
+}
+
+function attachDeviceCookie(
+  response: NextResponse,
+  request: NextRequest,
+  deviceId: string,
+  isNew: boolean
+) {
+  if (!isNew) return;
+  const isHttps =
+    request.headers.get("x-forwarded-proto") === "https" ||
+    request.nextUrl.protocol === "https:";
+  response.cookies.set(DEVICE_COOKIE_NAME, deviceId, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: isHttps,
+    path: "/",
+    maxAge: 60 * 60 * 24 * 30
+  });
+}
+
+function redirectNoStore(
+  url: string | URL,
+  request: NextRequest,
+  deviceId?: string,
+  isNewDevice?: boolean
+) {
+  const response = NextResponse.redirect(url, 302);
+  response.headers.set("Cache-Control", "no-store");
+  if (deviceId && isNewDevice) {
+    attachDeviceCookie(response, request, deviceId, true);
+  }
+  return response;
+}
+
+function escapeHtmlAttr(value: string) {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function renderInterstitialHtml(options: {
+  slug: string;
+  mode: Extract<VerificationMode, "smart" | "strict">;
+  token: string;
+  fallbackPath: string;
+}) {
+  const { slug, mode, token, fallbackPath } = options;
+  const safeFallback = escapeHtmlAttr(fallbackPath);
+  const configJson = JSON.stringify({
+    endpoint: `/api/resolve/${encodeURIComponent(slug)}`,
+    token,
+    mode,
+    fallback: fallbackPath
+  }).replace(/</g, "\\u003c");
+
+  const isStrict = mode === "strict";
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<meta name="robots" content="noindex,nofollow" />
+<title>Redirecting…</title>
+<noscript><meta http-equiv="refresh" content="0;url=${safeFallback}" /></noscript>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.card{width:min(360px,100%);background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px 24px;text-align:center;box-shadow:0 8px 24px rgba(15,23,42,.06)}
+.spinner{width:28px;height:28px;margin:0 auto 14px;border:3px solid #e2e8f0;border-top-color:#1d4ed8;border-radius:50%;animation:s .75s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+h1{margin:0 0 8px;font-size:17px;font-weight:700}
+p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
+.btn{margin-top:16px;width:100%;height:42px;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+.btn:disabled{opacity:.6}
+.hint{margin-top:12px;font-size:12px;color:#94a3b8}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<main class="card">
+  <div id="spin" class="spinner"></div>
+  <h1 id="title">${isStrict ? "Location Verification" : "Checking Access…"}</h1>
+  <p id="desc">${
+    isStrict
+      ? "Please allow location access so we can confirm you are in an eligible region."
+      : "Verifying your region, you will be redirected shortly."
+  }</p>
+  <button id="geoBtn" class="btn ${isStrict ? "" : "hidden"}" type="button">Allow Location & Continue</button>
+  <p id="hint" class="hint ${isStrict ? "" : "hidden"}">If location prompt does not appear in an in-app browser, try opening in Chrome or Safari.</p>
+</main>
+<script>
+(function(){
+  var cfg=${configJson};
+  var submitted=false;
+  function simpleHash(str){
+    var h=2166136261;
+    for(var i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,16777619);}
+    return (h>>>0).toString(16).padStart(8,"0");
+  }
+  function getClientFp(){
+    try{
+      var k="_vgl_fp";
+      var saved=window.localStorage&&localStorage.getItem(k);
+      if(saved&&saved.length>=8)return saved;
+      var raw=[
+        navigator.platform||"",
+        screen.width+"x"+screen.height+"x"+(window.devicePixelRatio||1),
+        Intl.DateTimeFormat().resolvedOptions().timeZone||"",
+        (navigator.languages&&navigator.languages.join(","))||navigator.language||""
+      ].join("|");
+      var fp=simpleHash(raw)+simpleHash(raw.split("").reverse().join(""));
+      if(window.localStorage)localStorage.setItem(k,fp);
+      return fp;
+    }catch(e){return "";}
+  }
+  function collectBaseSignals(){
+    var tz="";
+    try{tz=Intl.DateTimeFormat().resolvedOptions().timeZone||"";}catch(e){}
+    var offset=null;
+    try{offset=new Date().getTimezoneOffset();}catch(e){}
+    var langs=[];
+    try{
+      langs=Array.isArray(navigator.languages)&&navigator.languages.length
+        ? Array.prototype.slice.call(navigator.languages,0,6)
+        : (navigator.language?[navigator.language]:[]);
+    }catch(e){}
+    return {
+      timezone:tz,
+      timezoneOffset:offset,
+      languages:langs,
+      webdriver:Boolean(navigator.webdriver),
+      maxTouchPoints:typeof navigator.maxTouchPoints==="number"?navigator.maxTouchPoints:0,
+      deviceHash:getClientFp()
+    };
+  }
+  function submit(extra){
+    if(submitted)return;
+    submitted=true;
+    var signals=collectBaseSignals();
+    if(extra){for(var k in extra){signals[k]=extra[k];}}
+    fetch(cfg.endpoint,{
+      method:"POST",
+      credentials:"same-origin",
+      headers:{"content-type":"application/json"},
+      body:JSON.stringify({token:cfg.token,signals:signals})
+    })
+    .then(function(r){return r.json();})
+    .then(function(data){
+      window.location.replace((data&&data.redirectUrl)||cfg.fallback);
+    })
+    .catch(function(){
+      window.location.replace(cfg.fallback);
+    });
+  }
+  if(cfg.mode==="smart"){
+    submit(null);
+    return;
+  }
+  var btn=document.getElementById("geoBtn");
+  var desc=document.getElementById("desc");
+  function requestGeo(){
+    if(!navigator.geolocation){
+      submit({gps:null,gpsError:"unsupported"});
+      return;
+    }
+    if(btn)btn.disabled=true;
+    if(desc)desc.textContent="Requesting location permission…";
+    navigator.geolocation.getCurrentPosition(
+      function(pos){
+        submit({
+          gps:{
+            lat:pos.coords.latitude,
+            lng:pos.coords.longitude,
+            accuracy:pos.coords.accuracy
+          }
+        });
+      },
+      function(err){
+        submit({gps:null,gpsError:(err&&err.message)||"denied"});
+      },
+      {enableHighAccuracy:false,timeout:9000,maximumAge:60000}
+    );
+  }
+  if(btn)btn.addEventListener("click",requestGeo);
+  requestGeo();
+})();
+</script>
+</body>
+</html>`;
+}
 
 export async function GET(
   request: NextRequest,
@@ -11,35 +216,131 @@ export async function GET(
 ) {
   const { slug } = await context.params;
   const link = await getLinkBySlug(slug);
-  const fallbackUrl = createSiteUrl(
-    request,
-    `${FALLBACK_PATH}?ref=${encodeURIComponent(slug)}`,
-  );
+  const fallbackPath = `${FALLBACK_PATH}?ref=${encodeURIComponent(slug)}`;
+  const fallbackUrl = createSiteUrl(request, fallbackPath);
 
   if (!link || link.status !== "active") {
-    return NextResponse.redirect(fallbackUrl, 302);
+    return redirectNoStore(fallbackUrl, request);
   }
 
-  if (link.expiresAt && new Date(link.expiresAt).getTime() < Date.now()) {
-    return NextResponse.redirect(fallbackUrl, 302);
+  if (link.expiresAt && new Date(link.expiresAt).getTime() <= Date.now()) {
+    return redirectNoStore(fallbackUrl, request);
   }
 
-  const ip = getClientIp(request);
-  const countryCode = await getCountryFromRequest(request);
-  const decision = link.allowedCountries.includes(countryCode) ? "allowed" : "fallback";
+  const mode = link.verificationMode;
+  const { deviceId, isNew } = getOrCreateDeviceId(request);
+  const userAgent = request.headers.get("user-agent") ?? "";
+  const referer = request.headers.get("referer") ?? "";
 
-  await recordVisit({
-    link,
-    countryCode,
-    decision,
-    ip,
-    userAgent: request.headers.get("user-agent") ?? "",
-    referer: request.headers.get("referer") ?? ""
+  // Tier 1: Fast IP-only 302 redirect (zero interstitial delay)
+  if (mode === "fast") {
+    const geo = await getGeoIntelligenceFromRequest(request, {
+      requireNetworkInfo: false
+    });
+    const outcome = evaluateVerification({
+      mode: "fast",
+      allowedCountries: link.allowedCountries,
+      geo
+    });
+
+    await recordVisit({
+      link,
+      countryCode: geo.countryCode,
+      decision: outcome.decision,
+      ip: geo.ip,
+      userAgent,
+      referer,
+      verificationMode: "fast",
+      blockReason: outcome.blockReason,
+      isp: geo.isp || geo.org,
+      deviceHash: deviceId
+    });
+
+    return redirectNoStore(
+      outcome.decision === "allowed" ? link.targetUrl : fallbackUrl,
+      request,
+      deviceId,
+      isNew
+    );
+  }
+
+  // Tier 2 & 3 (smart / strict): Server-side fast pre-check before serving H5 interstitial
+  const geo = await getGeoIntelligenceFromRequest(request, {
+    requireNetworkInfo: true
   });
 
-  if (decision === "allowed") {
-    return NextResponse.redirect(link.targetUrl, 302);
+  if (!link.allowedCountries.includes(geo.countryCode)) {
+    await recordVisit({
+      link,
+      countryCode: geo.countryCode,
+      decision: "fallback",
+      ip: geo.ip,
+      userAgent,
+      referer,
+      verificationMode: mode,
+      blockReason: "country_blocked",
+      isp: geo.isp || geo.org,
+      deviceHash: deviceId
+    });
+    return redirectNoStore(fallbackUrl, request, deviceId, isNew);
   }
 
-  return NextResponse.redirect(fallbackUrl, 302);
+  if (geo.isDatacenterOrVpn && !geo.isTrustedCarrier) {
+    await recordVisit({
+      link,
+      countryCode: geo.countryCode,
+      decision: "fallback",
+      ip: geo.ip,
+      userAgent,
+      referer,
+      verificationMode: mode,
+      blockReason: "datacenter_vpn",
+      isp: geo.isp || geo.org,
+      deviceHash: deviceId
+    });
+    return redirectNoStore(fallbackUrl, request, deviceId, isNew);
+  }
+
+  const recentForeign = await hasRecentForeignVisit(deviceId, link.allowedCountries);
+  if (recentForeign) {
+    await recordVisit({
+      link,
+      countryCode: geo.countryCode,
+      decision: "fallback",
+      ip: geo.ip,
+      userAgent,
+      referer,
+      verificationMode: mode,
+      blockReason: "impossible_travel",
+      isp: geo.isp || geo.org,
+      deviceHash: deviceId
+    });
+    return redirectNoStore(fallbackUrl, request, deviceId, isNew);
+  }
+
+  // Passed server pre-checks -> serve ultra-lightweight H5 verification page (targetUrl NOT embedded)
+  const token = createVerificationToken({
+    slug: link.slug,
+    mode,
+    ip: geo.ip,
+    referer
+  });
+
+  const html = renderInterstitialHtml({
+    slug: link.slug,
+    mode,
+    token,
+    fallbackPath
+  });
+
+  const response = new NextResponse(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex, nofollow"
+    }
+  });
+  attachDeviceCookie(response, request, deviceId, isNew);
+  return response;
 }
