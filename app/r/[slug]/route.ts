@@ -6,6 +6,13 @@ import { getGeoIntelligenceFromRequest } from "@/lib/geo";
 import { createVerificationToken, evaluateVerification, getGeoBlockReason } from "@/lib/geo-rules";
 import { createSiteUrl } from "@/lib/site-url";
 import type { VerificationMode } from "@/lib/types";
+import {
+  buildWhatsAppDeepLink,
+  getClientPlatform,
+  prefersAndroidIntent,
+  type ClientPlatform,
+  type WhatsAppDeepLink
+} from "@/lib/whatsapp-deeplink";
 
 export const dynamic = "force-dynamic";
 
@@ -93,8 +100,10 @@ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:c
 @keyframes s{to{transform:rotate(360deg)}}
 h1{margin:0 0 8px;font-size:17px;font-weight:700}
 p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
-.btn{margin-top:16px;width:100%;height:42px;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+.btn{margin-top:16px;width:100%;height:42px;border:0;border-radius:8px;background:#1d4ed8;color:#fff;font-size:14px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
 .btn:disabled{opacity:.6;cursor:not-allowed}
+.wa-btn{background:#25d366;color:#fff}
+.sublink{display:inline-block;margin-top:12px;font-size:12px;color:#64748b;text-decoration:underline}
 .hint{margin-top:12px;font-size:12px;color:#94a3b8}
 .hidden{display:none}
 </style>
@@ -109,6 +118,8 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
       : "Verifying your region, you will be redirected shortly."
   }</p>
   <button id="geoBtn" class="btn ${isStrict ? "" : "hidden"}" type="button">Allow Location & Continue</button>
+  <a id="waBtn" class="btn wa-btn hidden" href="#" rel="noopener noreferrer">Open in WhatsApp</a>
+  <a id="waAlt" class="sublink hidden" href="#" rel="noopener noreferrer">Open directly in app</a>
   <p id="hint" class="hint ${isStrict ? "" : "hidden"}">If location prompt does not appear in an in-app browser, try opening in Chrome or Safari.</p>
 </main>
 <script>
@@ -159,6 +170,45 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
       deviceHash:getClientFp()
     };
   }
+  function launchWhatsApp(appLaunch){
+    var spinEl=document.getElementById("spin");
+    var titleEl=document.getElementById("title");
+    var descEl=document.getElementById("desc");
+    var geoBtnEl=document.getElementById("geoBtn");
+    var hintEl=document.getElementById("hint");
+    var waBtnEl=document.getElementById("waBtn");
+    var waAltEl=document.getElementById("waAlt");
+    var isIos=appLaunch.platform==="ios"||/iphone|ipad|ipod/i.test(navigator.userAgent||"");
+    var isDesktop=appLaunch.platform==="desktop";
+    var autoUrl=appLaunch.useAndroidIntent?appLaunch.androidIntentUrl:appLaunch.schemeUrl;
+    var primaryHref=isIos?appLaunch.webUrl:autoUrl;
+    var altHref=isIos?appLaunch.schemeUrl:appLaunch.webUrl;
+    if(geoBtnEl)geoBtnEl.classList.add("hidden");
+    if(hintEl)hintEl.classList.add("hidden");
+    if(spinEl)spinEl.classList.remove("hidden");
+    if(titleEl)titleEl.textContent="Opening WhatsApp…";
+    if(descEl)descEl.textContent="Launching WhatsApp app. Click the button below if it does not open automatically.";
+    if(waBtnEl){
+      waBtnEl.href=primaryHref;
+      waBtnEl.classList.remove("hidden");
+    }
+    if(waAltEl){
+      waAltEl.href=altHref;
+      waAltEl.textContent=isIos?"Try direct app link":(isDesktop?"Continue in browser":"Open in browser instead");
+      waAltEl.classList.remove("hidden");
+    }
+    var leftPage=false;
+    function markLeft(){leftPage=true;}
+    document.addEventListener("visibilitychange",function(){if(document.hidden)markLeft();});
+    window.addEventListener("pagehide",markLeft);
+    window.location.href=autoUrl;
+    setTimeout(function(){
+      if(leftPage)return;
+      if(spinEl)spinEl.classList.add("hidden");
+      if(titleEl)titleEl.textContent="Continue to WhatsApp";
+      if(descEl)descEl.textContent="Tap the button below to open WhatsApp directly.";
+    },1500);
+  }
   function submit(extra){
     if(submitted)return;
     submitted=true;
@@ -172,6 +222,10 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
     })
     .then(function(r){return r.json();})
     .then(function(data){
+      if(data&&data.ok&&data.appLaunch){
+        launchWhatsApp(data.appLaunch);
+        return;
+      }
       window.location.replace((data&&data.redirectUrl)||cfg.fallback);
     })
     .catch(function(){
@@ -232,6 +286,78 @@ p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
 </html>`;
 }
 
+function renderWhatsAppLaunchHtml(options: {
+  deepLink: WhatsAppDeepLink;
+  platform: ClientPlatform;
+  useAndroidIntent: boolean;
+}) {
+  const { deepLink, platform, useAndroidIntent } = options;
+  const autoUrl = useAndroidIntent ? deepLink.androidIntentUrl : deepLink.schemeUrl;
+  const isIos = platform === "ios";
+  const primaryHref = isIos ? deepLink.webUrl : autoUrl;
+  const altHref = isIos ? deepLink.schemeUrl : deepLink.webUrl;
+  const altLabel = isIos
+    ? "Try direct app link"
+    : platform === "desktop"
+      ? "Continue in browser"
+      : "Open in browser instead";
+  const safePrimaryHref = escapeHtmlAttr(primaryHref);
+  const safeAltHref = escapeHtmlAttr(altHref);
+  const safeWebUrl = escapeHtmlAttr(deepLink.webUrl);
+  const autoUrlJson = JSON.stringify(autoUrl).replace(/</g, "\\u003c");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<meta name="robots" content="noindex,nofollow" />
+<title>Opening WhatsApp…</title>
+<noscript><meta http-equiv="refresh" content="0;url=${safeWebUrl}" /></noscript>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:#f8fafc;color:#0f172a;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+.card{width:min(360px,100%);background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px 24px;text-align:center;box-shadow:0 8px 24px rgba(15,23,42,.06)}
+.spinner{width:28px;height:28px;margin:0 auto 14px;border:3px solid #e2e8f0;border-top-color:#25d366;border-radius:50%;animation:s .75s linear infinite}
+@keyframes s{to{transform:rotate(360deg)}}
+h1{margin:0 0 8px;font-size:17px;font-weight:700}
+p{margin:0;font-size:13px;line-height:1.55;color:#64748b}
+.btn{margin-top:16px;width:100%;height:44px;border:0;border-radius:8px;background:#25d366;color:#fff;font-size:15px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+.sublink{display:inline-block;margin-top:12px;font-size:12px;color:#64748b;text-decoration:underline}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<main class="card">
+  <div id="spin" class="spinner"></div>
+  <h1 id="title">Opening WhatsApp…</h1>
+  <p id="desc">Launching WhatsApp app. Tap the button below if it does not open automatically.</p>
+  <a id="openBtn" class="btn" href="${safePrimaryHref}" rel="noopener noreferrer">Open in WhatsApp</a>
+  <a class="sublink" href="${safeAltHref}" rel="noopener noreferrer">${altLabel}</a>
+</main>
+<script>
+(function(){
+  var autoUrl=${autoUrlJson};
+  var leftPage=false;
+  function markLeft(){leftPage=true;}
+  document.addEventListener("visibilitychange",function(){if(document.hidden)markLeft();});
+  window.addEventListener("pagehide",markLeft);
+  window.location.href=autoUrl;
+  setTimeout(function(){
+    if(leftPage)return;
+    var spin=document.getElementById("spin");
+    var title=document.getElementById("title");
+    var desc=document.getElementById("desc");
+    if(spin)spin.classList.add("hidden");
+    if(title)title.textContent="Continue to WhatsApp";
+    if(desc)desc.textContent="Tap the button below to open WhatsApp directly.";
+  },1500);
+})();
+</script>
+</body>
+</html>`;
+}
+
 export async function GET(
   request: NextRequest,
   context: { params: Promise<{ slug: string }> }
@@ -277,6 +403,27 @@ export async function GET(
       isp: geo.isp || geo.org,
       deviceHash: deviceId
     });
+
+    if (outcome.decision === "allowed") {
+      const waDeepLink = buildWhatsAppDeepLink(link.targetUrl);
+      if (waDeepLink) {
+        const html = renderWhatsAppLaunchHtml({
+          deepLink: waDeepLink,
+          platform: getClientPlatform(userAgent),
+          useAndroidIntent: prefersAndroidIntent(userAgent)
+        });
+        const response = new NextResponse(html, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow"
+          }
+        });
+        attachDeviceCookie(response, request, deviceId, isNew);
+        return response;
+      }
+    }
 
     return redirectNoStore(
       outcome.decision === "allowed" ? link.targetUrl : fallbackUrl,

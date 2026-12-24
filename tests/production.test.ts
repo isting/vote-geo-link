@@ -270,3 +270,120 @@ test("login, Basic and Bearer share a password failure limit", async (t) => {
     await stop();
   }
 });
+
+test("WhatsApp target links launch app on mobile and desktop while preserving non-WhatsApp redirects", async (t) => {
+  const sandbox = await getSandbox(t);
+  const { request, stop } = await startProduction(sandbox.dir, password);
+  const waTarget = "https://chat.whatsapp.com/C5SO0aDN5zGK3QqifhvoEX";
+  const iosUa =
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1";
+  const androidChromeUa =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+  const desktopUa =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+  try {
+    const login = await request("/api/auth/login", { method: "POST", headers: ingress, body: { password } });
+    assert.equal(login.status, 200);
+    const auth = { cookie: getCookie(login) };
+
+    const create = async (verificationMode: CampaignLink["verificationMode"]) => {
+      const response = await request("/api/links", {
+        method: "POST",
+        headers: auth,
+        body: { name: `wa-${verificationMode}`, targetUrl: waTarget, allowedCountries: ["IN"], verificationMode }
+      });
+      assert.equal(response.status, 201);
+      return ((await response.json()) as { link: CampaignLink }).link;
+    };
+
+    const [waFast, waSmart] = await Promise.all([create("fast"), create("smart")]);
+
+    // Fast mode: desktop launches whatsapp:// with browser fallback link
+    const desktopFast = await request("/r/" + waFast.slug, {
+      headers: { ...ingress, "user-agent": desktopUa }
+    });
+    assert.equal(desktopFast.status, 200);
+    const desktopHtml = await desktopFast.text();
+    assert.ok(desktopHtml.includes('href="whatsapp://chat?code=C5SO0aDN5zGK3QqifhvoEX"'));
+    assert.ok(desktopHtml.includes(`href="${waTarget}"`));
+    assert.ok(desktopHtml.includes("Continue in browser"));
+
+    // Fast mode: blocked region still redirects to fallback without leaking invite code
+    const blockedFast = await request("/r/" + waFast.slug, {
+      headers: { ...ingress, "x-geolink-country": "SG", "user-agent": iosUa }
+    });
+    assert.equal(blockedFast.status, 302);
+    assert.equal(blockedFast.headers.get("location"), publicOrigin + "/unavailable?ref=" + waFast.slug);
+
+    // Fast mode: iOS gets lightweight WhatsApp deep-link launcher page
+    const iosFast = await request("/r/" + waFast.slug, {
+      headers: { ...ingress, "user-agent": iosUa }
+    });
+    assert.equal(iosFast.status, 200);
+    const iosHtml = await iosFast.text();
+    assert.ok(iosHtml.includes("whatsapp://chat?code=C5SO0aDN5zGK3QqifhvoEX"));
+    assert.ok(iosHtml.includes(`href="${waTarget}"`));
+
+    // Fast mode: Android Chrome gets intent:// launcher with browser fallback
+    const androidFast = await request("/r/" + waFast.slug, {
+      headers: { ...ingress, "user-agent": androidChromeUa }
+    });
+    assert.equal(androidFast.status, 200);
+    const androidHtml = await androidFast.text();
+    assert.ok(androidHtml.includes("intent://chat?code=C5SO0aDN5zGK3QqifhvoEX#Intent;scheme=whatsapp;"));
+
+    // Smart mode: interstitial still hides targetUrl until resolved; mobile & desktop get appLaunch payload
+    const smartH5 = await request("/r/" + waSmart.slug, {
+      headers: { ...ingress, "user-agent": iosUa }
+    });
+    assert.equal(smartH5.status, 200);
+    const smartHtml = await smartH5.text();
+    assert.equal(smartHtml.includes("C5SO0aDN5zGK3QqifhvoEX"), false);
+    const config = smartHtml.match(/var cfg=(\{[^\r\n]+\});/);
+    assert.ok(config);
+    const { endpoint, token } = JSON.parse(config[1]);
+
+    const resolvedMobile = await request(endpoint, {
+      method: "POST",
+      headers: { ...ingress, "user-agent": iosUa, cookie: getCookie(smartH5) },
+      body: {
+        token,
+        signals: { timezone: "Asia/Kolkata", timezoneOffset: -330, languages: ["en-IN"] }
+      }
+    });
+    assert.equal(resolvedMobile.status, 200);
+    const mobilePayload = (await resolvedMobile.json()) as {
+      ok: boolean;
+      redirectUrl: string;
+      appLaunch?: { platform: string; schemeUrl: string; useAndroidIntent: boolean };
+    };
+    assert.equal(mobilePayload.ok, true);
+    assert.equal(mobilePayload.redirectUrl, waTarget);
+    assert.equal(mobilePayload.appLaunch?.platform, "ios");
+    assert.equal(mobilePayload.appLaunch?.schemeUrl, "whatsapp://chat?code=C5SO0aDN5zGK3QqifhvoEX");
+    assert.equal(mobilePayload.appLaunch?.useAndroidIntent, false);
+
+    const resolvedDesktop = await request(endpoint, {
+      method: "POST",
+      headers: { ...ingress, "user-agent": desktopUa, cookie: getCookie(smartH5) },
+      body: {
+        token,
+        signals: { timezone: "Asia/Kolkata", timezoneOffset: -330, languages: ["en-IN"] }
+      }
+    });
+    assert.equal(resolvedDesktop.status, 200);
+    const desktopPayload = (await resolvedDesktop.json()) as {
+      ok: boolean;
+      redirectUrl: string;
+      appLaunch?: { platform: string; schemeUrl: string; useAndroidIntent: boolean };
+    };
+    assert.equal(desktopPayload.ok, true);
+    assert.equal(desktopPayload.redirectUrl, waTarget);
+    assert.equal(desktopPayload.appLaunch?.platform, "desktop");
+    assert.equal(desktopPayload.appLaunch?.schemeUrl, "whatsapp://chat?code=C5SO0aDN5zGK3QqifhvoEX");
+    assert.equal(desktopPayload.appLaunch?.useAndroidIntent, false);
+  } finally {
+    await stop();
+  }
+});

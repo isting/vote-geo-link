@@ -7,6 +7,11 @@ import {
   type ClientSignals
 } from "@/lib/geo-rules";
 import { createSiteUrl } from "@/lib/site-url";
+import {
+  buildWhatsAppDeepLink,
+  getClientPlatform,
+  prefersAndroidIntent
+} from "@/lib/whatsapp-deeplink";
 
 export const dynamic = "force-dynamic";
 
@@ -133,6 +138,21 @@ export async function POST(
   });
 
   if (outcome.decision === "allowed") {
+    const waDeepLink = buildWhatsAppDeepLink(link.targetUrl);
+    if (waDeepLink) {
+      return jsonNoStore({
+        ok: true,
+        redirectUrl: link.targetUrl,
+        appLaunch: {
+          kind: waDeepLink.kind,
+          platform: getClientPlatform(userAgent),
+          webUrl: waDeepLink.webUrl,
+          schemeUrl: waDeepLink.schemeUrl,
+          androidIntentUrl: waDeepLink.androidIntentUrl,
+          useAndroidIntent: prefersAndroidIntent(userAgent)
+        }
+      });
+    }
     return jsonNoStore({ ok: true, redirectUrl: link.targetUrl });
   }
 
